@@ -656,7 +656,10 @@ def setup_router():
             continue
         key = key_get(name) or os.environ.get(name, "").strip() or None
         if not key:
-            key = getpass.getpass(f"Paste your {provider} API key ({name}), or press Enter to skip: ").strip()
+            try:
+                key = getpass.getpass(f"Paste your {provider} API key ({name}), or press Enter to skip: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                key = ""  # no terminal to type in: set the {name} environment variable and run setup again
             if not key:
                 say(f"No {provider} key: its models will be skipped", "!")
                 continue
@@ -679,6 +682,8 @@ def cmd_setup(a):
     if a.dry_run:
         say(f"This computer: {platform.system()} {platform.machine()}{' (WSL)' if IS_WSL else ''}; "
             f"background jobs use {svc_kind()}; settings in {MACHINE}")
+        if svc_kind() == "none":
+            say("No systemd or cron here: setup would start OmniRoute now, without a weekly check.", "!")
         for name, args, kw in (("omniroute", router_args(), {"keep_alive": True}), ("check", check_args(), {"weekly": True})):
             for path, body in svc_files(name, args, **kw).items():
                 print(f"\n--- {path} ---\n{body}")
