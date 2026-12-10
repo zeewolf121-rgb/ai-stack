@@ -1,0 +1,36 @@
+# How this project uses AI models. Read by `ai-stack ask`. See AI-STACK.md.
+#
+# Engines:
+#   local   Ollama on this computer (free, nothing leaves it)
+#   router  OmniRoute's free-first combo (free cloud models, priority fallback)
+#   gemini  Gemini CLI, free tier
+#   codex   Codex CLI, read-only, in an empty folder (give it the diff)
+#   claude  Claude Code, read-only tools, in this project folder (paid: last or for judgment)
+#
+# Each role tries its chain in order and moves on when an engine fails, times out,
+# or gives an answer that fails the check.
+
+[roles.draft]          # rewrite, summarise, explain a facts block
+chain = ["local", "router", "claude"]
+
+[roles.second-opinion] # an independent view; give it masked or public data only
+chain = ["gemini", "router", "local"]
+
+[roles.review]         # review a diff; first line must be APPROVE or REJECT
+chain = ["codex", "claude"]
+
+[roles.plan]           # decisions, plans, code: worth paying for
+chain = ["claude"]
+
+[roles.private]        # anything that must not leave this computer
+chain = ["local"]
+
+[limits]               # seconds per engine; the whole process group is killed at the limit
+local = 420
+router = 180
+gemini = 300
+codex = 400
+claude = 900
+
+[claude]
+tools = "Read Glob Grep"   # the fewest tools that do the job

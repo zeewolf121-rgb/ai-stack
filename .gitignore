@@ -1,0 +1,7 @@
+__pycache__/
+logs/
+stack.toml
+!defaults/stack.toml
+!templates/stack.toml
+keys.env
+.DS_Store

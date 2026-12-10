@@ -1,0 +1,993 @@
+#!/usr/bin/env python3
+"""ai-stack: the free-first multi-model method, for any project on this computer.
+
+  ai-stack setup              once per computer: install, sign in, keys, router, background jobs
+  ai-stack check              test every model, rebuild the router combo, warn about logins (weekly, automatic)
+  ai-stack doctor             show what is installed, signed in and running
+  ai-stack init [DIR]         add the method to a project (.ai/stack.toml, AI-STACK.md, agent notes)
+  ai-stack ask --role ROLE    ask a model, free first, with fallback, checks and a usage log
+  ai-stack usage [--days N]   what this project's model calls used
+
+Machine settings: ~/.config/ai-stack/stack.toml. Project settings: <project>/.ai/stack.toml.
+Runs on macOS (Apple silicon) and Linux (x86_64, arm64; Windows through WSL).
+Needs Python 3.11+ (tomllib). No third-party packages.
+"""
+import argparse
+import datetime as dt
+import getpass
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+import urllib.request
+from pathlib import Path
+
+HOME = Path.home()
+KIT = Path(__file__).resolve().parent
+CONF = Path(os.environ.get("AI_STACK_CONFIG", HOME / ".config" / "ai-stack"))
+MACHINE = CONF / "stack.toml"
+LOGS = CONF / "logs"
+IS_MAC = platform.system() == "Darwin"
+IS_LINUX = platform.system() == "Linux"
+IS_WSL = IS_LINUX and "microsoft" in platform.release().lower()
+LOCAL_BIN = HOME / ".local" / "bin"
+_dirs = (["/opt/homebrew/bin", "/opt/homebrew/sbin"] if IS_MAC else []) + [str(LOCAL_BIN), "/usr/local/bin",
+                                                                       "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+PATH_ENV = ":".join(d for d in dict.fromkeys(_dirs + os.environ.get("PATH", "").split(":")) if d)
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+FAILED = re.compile(r"^\s*(✖|error:|\[?[45]\d\d\]?:? (bad request|unauthori|forbidden|not found|too many|internal)|"
+                    r"failed to authenticate|.*(rate.?limit(ed| exceeded)|usage limit|verify your account|"
+                    r"not logged in|please (log|sign) ?in))", re.I)
+TEST_Q = "What is 17 plus 25? Answer with the number only."
+
+
+# ---------- small helpers ----------
+
+def say(msg, kind="·"):
+    print(f"{kind} {msg}", flush=True)
+
+
+def machine():
+    if not MACHINE.exists():
+        MACHINE.parent.mkdir(parents=True, exist_ok=True)
+        old = KIT / "stack.toml"  # settings from before the move to ~/.config
+        shutil.copy(old if old.exists() else KIT / "defaults" / "stack.toml", MACHINE)
+    return tomllib.loads(MACHINE.read_text())
+
+
+def run(cmd, timeout=60, stdin=None, cwd=None, env=None):
+    """Run a command in its own process group; kill the whole group at the time limit.
+    Returns (exit code, stdout, stderr); exit code 124 means it timed out."""
+    e = dict(os.environ, PATH=PATH_ENV, NO_COLOR="1", **(env or {}))
+    try:
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=cwd, env=e,
+                             start_new_session=True)
+    except FileNotFoundError:
+        return 127, "", f"{cmd[0]}: not installed"
+    try:
+        out, err = p.communicate(stdin, timeout=timeout)
+        return p.returncode, out, err
+    except subprocess.TimeoutExpired:
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(p.pid, sig)
+            except ProcessLookupError:
+                break
+            time.sleep(2)
+        out, err = p.communicate()
+        return 124, out or "", (err or "") + f"\ntimed out after {timeout}s"
+    finally:
+        try:
+            os.killpg(p.pid, signal.SIGTERM)  # nothing it started is left behind
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def clean(text):
+    """Drop colour codes and OmniRoute/Gemini start-up noise."""
+    keep = []
+    for line in ANSI.sub("", text or "").splitlines():
+        s = line.strip()
+        if s.startswith(("📋 Loaded env", "⚠ STORAGE_ENCRYPTION_KEY", "Warning: 256-color", "Skill conflict detected",
+                         "Loaded cached credentials", "YOLO mode", "Data collection is disabled")):
+            continue
+        keep.append(line.rstrip())
+    return "\n".join(keep).strip()
+
+
+def have(tool):
+    return shutil.which(tool, path=PATH_ENV) is not None
+
+
+def notify(msg):
+    LOGS.mkdir(parents=True, exist_ok=True)
+    with open(LOGS / "alerts.log", "a") as f:
+        f.write(f"{dt.datetime.now():%Y-%m-%d %H:%M} {msg}\n")
+    if IS_MAC:
+        run(["osascript", "-e", f'display notification {json.dumps(msg)} with title "AI stack"'], timeout=10)
+    elif have("notify-send"):
+        run(["notify-send", "AI stack", msg], timeout=10)
+
+
+def usable(answer, min_chars=1):
+    a = (answer or "").strip()
+    if len(a) < min_chars:
+        return False
+    return not FAILED.match(a.splitlines()[0])
+
+
+# ---------- API keys ----------
+# macOS: the Keychain. Linux: the desktop keyring through secret-tool; with no keyring
+# (servers, WSL, containers) a file readable only by you.
+
+KEYS_FILE = CONF / "keys.env"
+
+
+def _keys_file():
+    if not KEYS_FILE.exists():
+        return {}
+    return dict(l.split("=", 1) for l in KEYS_FILE.read_text().splitlines() if "=" in l and not l.startswith("#"))
+
+
+def key_get(name):
+    if IS_MAC:
+        rc, out, _ = run(["security", "find-generic-password", "-s", "ai-stack", "-a", name, "-w"], timeout=10)
+        return out.strip() if rc == 0 and out.strip() else None
+    if have("secret-tool"):
+        rc, out, _ = run(["secret-tool", "lookup", "service", "ai-stack", "account", name], timeout=10)
+        if rc == 0 and out.strip():
+            return out.strip()
+    return _keys_file().get(name) or None
+
+
+def key_set(name, value):
+    """Stores the key; returns where it went."""
+    if IS_MAC:
+        run(["security", "add-generic-password", "-U", "-s", "ai-stack", "-a", name, "-w", value], timeout=10)
+        return "the Keychain"
+    if have("secret-tool"):
+        rc, _, _ = run(["secret-tool", "store", "--label", f"ai-stack {name}", "service", "ai-stack", "account", name],
+                       timeout=15, stdin=value)
+        if rc == 0 and key_get(name) == value:
+            return "the system keyring"
+    keys = _keys_file()
+    keys[name] = value
+    CONF.mkdir(parents=True, exist_ok=True)
+    fd = os.open(KEYS_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write("# ai-stack API keys. Readable only by you. Never share or commit this file.\n")
+        f.writelines(f"{k}={v}\n" for k, v in keys.items())
+    os.chmod(KEYS_FILE, 0o600)
+    return f"{KEYS_FILE} (readable only by you)"
+
+
+# ---------- background jobs ----------
+# Two jobs: "omniroute" keeps the router running; "check" runs every Sunday at 09:30.
+# macOS: launchd agents. Linux: systemd user units; without systemd (WSL without it,
+# containers), cron @reboot and weekly lines; with neither, the router is started now only.
+
+AGENTS = HOME / "Library" / "LaunchAgents"
+UNITS = HOME / ".config" / "systemd" / "user"
+CRON_TAG = "# ai-stack:"
+
+PLIST = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>{label}</string>
+<key>ProgramArguments</key><array>{args}</array>
+<key>EnvironmentVariables</key><dict><key>PATH</key><string>{path}</string></dict>
+<key>RunAtLoad</key><{run_at_load}/>
+{keep_alive}
+{when}
+<key>StandardOutPath</key><string>{log}</string>
+<key>StandardErrorPath</key><string>{log}</string>
+</dict></plist>
+"""
+
+SERVICE = """[Unit]
+Description=ai-stack {name}
+
+[Service]
+Type={type}
+ExecStart={exec}
+Environment="PATH={path}"
+StandardOutput=append:{log}
+StandardError=append:{log}
+{restart}
+"""
+
+SERVICE_INSTALL = """
+[Install]
+WantedBy=default.target
+"""
+
+TIMER = """[Unit]
+Description=ai-stack {name}, every Sunday at 09:30
+
+[Timer]
+OnCalendar=Sun *-*-* 09:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+"""
+
+
+def job_path():
+    """A short PATH for background jobs: the standard folders plus wherever the tools are."""
+    dirs = list(_dirs)
+    for tool in ("node", "ollama", "omniroute", "claude", "codex", "gemini"):
+        w = shutil.which(tool, path=PATH_ENV)
+        if w and " " not in w:
+            dirs.insert(0, str(Path(w).parent))
+    return ":".join(dict.fromkeys(dirs))
+
+
+def _label(name):
+    return f"local.ai-stack.{name}"
+
+
+def svc_kind():
+    if IS_MAC:
+        return "launchd"
+    if IS_LINUX and have("systemctl") and run(["systemctl", "--user", "show-environment"], timeout=10)[0] == 0:
+        return "systemd"
+    return "cron" if have("crontab") else "none"
+
+
+def _crontab():
+    rc, out, _ = run(["crontab", "-l"], timeout=10)
+    return out if rc == 0 else ""
+
+
+def svc_installed(name):
+    kind = svc_kind()
+    if kind == "launchd":
+        return (AGENTS / f"{_label(name)}.plist").exists()
+    if kind == "systemd":
+        return (UNITS / f"ai-stack-{name}.{'timer' if name == 'check' else 'service'}").exists()
+    if kind == "cron":
+        return f"{CRON_TAG}{name}" in _crontab()
+    return False
+
+
+def _sq(s):
+    return "'" + str(s).replace("'", "'\\''") + "'"
+
+
+def svc_files(name, args, weekly=False, keep_alive=False):
+    """The job definitions for this computer: {path: text}. Also used by `ai-stack setup --dry-run`."""
+    log = LOGS / f"{_label(name)}.log"
+    kind = svc_kind()
+    if kind == "launchd":
+        when = ("<key>StartCalendarInterval</key><dict><key>Weekday</key><integer>0</integer>"
+                "<key>Hour</key><integer>9</integer><key>Minute</key><integer>30</integer></dict>") if weekly else ""
+        return {AGENTS / f"{_label(name)}.plist": PLIST.format(
+            label=_label(name), args="".join(f"<string>{a}</string>" for a in args), path=job_path(),
+            run_at_load="true" if keep_alive else "false", keep_alive="<key>KeepAlive</key><true/>" if keep_alive else "",
+            when=when, log=log)}
+    if kind == "systemd":
+        svc = SERVICE.format(name=name, type="simple" if keep_alive else "oneshot",
+                             exec=" ".join('"' + str(a).replace('"', '\\"') + '"' for a in args), path=job_path(),
+                             log=log, restart="Restart=always\nRestartSec=5" if keep_alive else "")
+        files = {UNITS / f"ai-stack-{name}.service": svc + (SERVICE_INSTALL if keep_alive else "")}
+        if weekly:
+            files[UNITS / f"ai-stack-{name}.timer"] = TIMER.format(name=name)
+        return files
+    if kind == "cron":
+        cmd = " ".join(_sq(a) for a in args) + f" >> {_sq(log)} 2>&1"
+        when = "30 9 * * 0" if weekly else "@reboot"
+        return {Path("crontab"): f"{when} PATH={job_path()} {cmd} {CRON_TAG}{name}"}
+    return {}
+
+
+def _spawn(args, log):
+    """Starts a long-running program that outlives this command (no service manager)."""
+    with open(log, "a") as f:
+        subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=f, stderr=f, start_new_session=True,
+                         env=dict(os.environ, PATH=PATH_ENV))
+
+
+def svc_restart(name, args=None):
+    kind = svc_kind()
+    if kind == "launchd":
+        run(["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{_label(name)}"], timeout=20)
+    elif kind == "systemd":
+        run(["systemctl", "--user", "restart", f"ai-stack-{name}.service"], timeout=30)
+    elif args:
+        LOGS.mkdir(parents=True, exist_ok=True)
+        _spawn(args, LOGS / f"{_label(name)}.log")
+
+
+def svc_install(name, args, weekly=False, keep_alive=False):
+    """Installs or updates a background job. Returns True when something changed."""
+    LOGS.mkdir(parents=True, exist_ok=True)
+    kind = svc_kind()
+    files = svc_files(name, args, weekly, keep_alive)
+    if kind == "launchd":
+        (plist, body), = files.items()
+        if plist.exists() and plist.read_text() == body:
+            return False
+        AGENTS.mkdir(parents=True, exist_ok=True)
+        uid = os.getuid()
+        target = f"gui/{uid}/{_label(name)}"
+        run(["launchctl", "bootout", target], timeout=20)
+        for _ in range(20):  # bootout finishes in the background; loading too early fails
+            if run(["launchctl", "print", target], timeout=10)[0] != 0:
+                break
+            time.sleep(0.5)
+        plist.write_text(body)
+        for _ in range(5):
+            if run(["launchctl", "bootstrap", f"gui/{uid}", str(plist)], timeout=20)[0] == 0:
+                break
+            time.sleep(2)
+        return True
+    if kind == "systemd":
+        UNITS.mkdir(parents=True, exist_ok=True)
+        changed = False
+        for f, body in files.items():
+            if not (f.exists() and f.read_text() == body):
+                f.write_text(body)
+                changed = True
+        if changed:
+            unit = f"ai-stack-{name}.{'timer' if weekly else 'service'}"
+            run(["systemctl", "--user", "daemon-reload"], timeout=30)
+            run(["systemctl", "--user", "enable", unit], timeout=30)
+            run(["systemctl", "--user", "restart", unit], timeout=30)
+        return changed
+    if kind == "cron":
+        line = files[Path("crontab")]
+        cur = _crontab()
+        changed = line not in cur.splitlines()
+        if changed:
+            keep = [l for l in cur.splitlines() if not l.endswith(f"{CRON_TAG}{name}")]
+            run(["crontab", "-"], timeout=10, stdin="\n".join(keep + [line]) + "\n")
+        if keep_alive:
+            svc_restart(name, args)  # @reboot covers the next start; start it now too
+        return changed
+    if keep_alive:
+        svc_restart(name, args)
+    return False
+
+
+def svc_remove(name):
+    kind = svc_kind()
+    if kind == "launchd":
+        run(["launchctl", "bootout", f"gui/{os.getuid()}/{_label(name)}"], timeout=20)
+        (AGENTS / f"{_label(name)}.plist").unlink(missing_ok=True)
+    elif kind == "systemd":
+        for ext in ("timer", "service"):
+            run(["systemctl", "--user", "disable", "--now", f"ai-stack-{name}.{ext}"], timeout=30)
+            (UNITS / f"ai-stack-{name}.{ext}").unlink(missing_ok=True)
+        run(["systemctl", "--user", "daemon-reload"], timeout=30)
+    elif kind == "cron":
+        cur = _crontab()
+        if f"{CRON_TAG}{name}" in cur:
+            keep = [l for l in cur.splitlines() if not l.endswith(f"{CRON_TAG}{name}")]
+            run(["crontab", "-"], timeout=10, stdin="\n".join(keep) + "\n")
+
+
+# ---------- router (OmniRoute) ----------
+
+def router_url():
+    return f"http://127.0.0.1:{machine()['router'].get('port', 20128)}"
+
+
+def router_up():
+    try:
+        with urllib.request.urlopen(router_url() + "/", timeout=3):
+            return True
+    except Exception:  # noqa: BLE001 - any failure means "not up"
+        return False
+
+
+def router_connections():
+    """{provider: [status, ...]} from `omniroute providers list` (its JSON output flag is ignored)."""
+    _, out, _ = run(["omniroute", "providers", "list"], timeout=30)
+    conns = {}
+    for line in clean(out).splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and re.fullmatch(r"[0-9a-f]{8}", parts[0]):
+            conns.setdefault(parts[1], []).append(parts[-1] if len(parts) > 2 else "")
+    return conns
+
+
+def router_chat(model, prompt, timeout):
+    """One request through OmniRoute. Returns (answer, served_by, tokens, error)."""
+    rc, out, err = run(["omniroute", "chat", "-m", model, "--stdin", "--timeout", str(timeout * 1000)],
+                       timeout=timeout + 15, stdin=prompt)
+    text = clean(out + "\n" + err)
+    if rc != 0 or "✖" in ANSI.sub("", out + err):
+        return "", "", 0, (text.splitlines() or ["failed"])[-1][:200]
+    lines = text.splitlines()
+    served, tokens = model, 0
+    if lines and re.fullmatch(r"\[.*\]", lines[-1].strip()):
+        meta = lines.pop().strip("[] ")
+        served = meta.split("·")[0].strip()
+        m = re.search(r"([\d,]+)\s*tok", meta)
+        tokens = int(m.group(1).replace(",", "")) if m else 0
+    return "\n".join(lines).strip(), served, tokens, ""
+
+
+def combo_models(name):
+    _, out, _ = run(["omniroute", "combo", "list", "--output", "json"], timeout=30)
+    raw = ANSI.sub("", out)
+    try:
+        data = json.loads(raw[raw.index("{"):])
+    except ValueError:
+        return None
+    for c in data.get("combos", []):
+        if c.get("name") == name:
+            return [m.get("model") for m in c.get("models", [])]
+    return None
+
+
+# ---------- setup ----------
+
+def total_memory_gb():
+    if IS_MAC:
+        return int(run(["sysctl", "-n", "hw.memsize"])[1] or 0) / 2**30
+    try:
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30
+    except (ValueError, OSError):
+        return 0
+
+
+def check_prereqs():
+    ok = True
+    arch = platform.machine().lower()
+    if IS_MAC:
+        if arch != "arm64":
+            say("On a Mac this kit needs Apple silicon (M1 or later).", "✖"); ok = False
+        if not have("brew"):
+            say("Homebrew is missing. Install it from https://brew.sh, then run setup again.", "✖"); ok = False
+    elif IS_LINUX:
+        if arch not in ("x86_64", "amd64", "aarch64", "arm64"):
+            say(f"This kit supports x86_64 and arm64 Linux, not {arch}.", "✖"); ok = False
+        for tool in ("curl", "tar", "xz"):
+            if not have(tool):
+                say(f"{tool} is missing. Install it with your package manager (for example: sudo apt install {tool}"
+                    f"{'-utils' if tool == 'xz' else ''}), then run setup again.", "✖"); ok = False
+        if IS_WSL:
+            say("Windows Subsystem for Linux found: sign-in links open in your Windows browser.")
+    else:
+        say(f"{platform.system()} is not supported. On Windows, install WSL (wsl --install) and run this inside it.", "✖")
+        ok = False
+    mem = total_memory_gb()
+    if 0 < mem < 16:
+        say(f"{mem:.0f} GB memory: the local model needs 16 GB or more. It will be slow or fail.", "!")
+    free = shutil.disk_usage(HOME).free / 2**30
+    if free < 12:
+        say(f"{free:.0f} GB free disk: about 12 GB is needed.", "!")
+    return ok
+
+
+def node_ok():
+    rc, out, _ = run(["node", "-v"])
+    if rc != 0:
+        return False
+    try:
+        major, minor, patch = (int(x) for x in out.strip().lstrip("v").split(".")[:3])
+    except ValueError:
+        return False
+    return (major == 22 and (minor, patch) >= (22, 2)) or 24 <= major <= 26
+
+
+def install_node_linux():
+    """Node.js 24 from nodejs.org into ~/.local/node, checked against the published SHA-256. No sudo."""
+    arch = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "arm64": "arm64"}[platform.machine().lower()]
+    base = "https://nodejs.org/dist/latest-v24.x/"
+    with urllib.request.urlopen(base + "SHASUMS256.txt", timeout=60) as r:
+        sums = r.read().decode()
+    sha, fname = next(l.split() for l in sums.splitlines() if l.endswith(f"-linux-{arch}.tar.xz"))
+    with tempfile.TemporaryDirectory() as tmp:
+        tarball = Path(tmp) / fname
+        urllib.request.urlretrieve(base + fname, tarball)
+        if hashlib.sha256(tarball.read_bytes()).hexdigest() != sha:
+            raise SystemExit("The Node.js download does not match its published checksum. Stopped.")
+        run(["tar", "-xJf", str(tarball), "-C", tmp], timeout=600)
+        dest = HOME / ".local" / "node"
+        if dest.exists():
+            shutil.rmtree(dest)
+        shutil.move(str(Path(tmp) / fname[:-len(".tar.xz")]), dest)
+    LOCAL_BIN.mkdir(parents=True, exist_ok=True)
+    for tool in ("node", "npm", "npx"):
+        link = LOCAL_BIN / tool
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to(dest / "bin" / tool)
+
+
+def install():
+    if not node_ok():
+        say("Installing Node.js (OmniRoute needs 22.22.2+ or 24 to 26)")
+        if IS_MAC:
+            run(["brew", "install", "node"], timeout=1800)
+        else:
+            install_node_linux()
+    if not have("ollama") and local_up() is None:
+        say("Installing Ollama")
+        if IS_MAC:
+            run(["brew", "install", "ollama"], timeout=1800)
+        else:
+            say("Ollama's official installer asks for your password (it installs a system service).", "→")
+            subprocess.run(["sh", "-c", "curl -fsSL https://ollama.com/install.sh | sh"], env=dict(os.environ, PATH=PATH_ENV))
+    npm = {"codex": "@openai/codex", "gemini": "@google/gemini-cli", "omniroute": "omniroute"}
+    missing = [pkg for tool, pkg in npm.items() if not have(tool)]
+    if missing:
+        say("Installing " + ", ".join(missing))
+        # On Linux, global packages go to ~/.local so no sudo is needed.
+        env = {} if IS_MAC else {"NPM_CONFIG_PREFIX": str(HOME / ".local")}
+        rc, out, err = run(["npm", "install", "-g", *missing], timeout=1800, env=env)
+        if rc != 0:
+            say(clean(err)[-300:], "✖")
+    if not have("claude"):
+        say("Installing Claude Code (official installer)")
+        run(["bash", "-c", "curl -fsSL https://claude.ai/install.sh | bash"], timeout=1800)
+    for tool in ("node", "ollama", "codex", "gemini", "omniroute", "claude"):
+        if tool == "ollama" and not have(tool) and local_up() is not None:
+            say("ollama: reached at " + machine()["local"]["url"], "✔")
+            continue
+        say(f"{tool}: {'ok' if have(tool) else 'NOT INSTALLED'}", "✔" if have(tool) else "✖")
+
+
+def local_up():
+    try:
+        with urllib.request.urlopen(machine()["local"]["url"] + "/api/tags", timeout=3) as r:
+            return [m["name"] for m in json.load(r).get("models", [])]
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def ollama_start_hint():
+    if IS_MAC:
+        return "brew services start ollama"
+    return "sudo systemctl start ollama   (without systemd: ollama serve)"
+
+
+def start_ollama():
+    if IS_MAC:
+        run(["brew", "services", "start", "ollama"], timeout=60)
+    elif have("systemctl") and run(["systemctl", "is-enabled", "ollama"], timeout=10)[0] == 0:
+        say("Starting the Ollama service (it may ask for your password)", "→")
+        subprocess.run(["sudo", "systemctl", "start", "ollama"])
+    elif have("ollama"):
+        svc_install("ollama", [shutil.which("ollama", path=PATH_ENV), "serve"], keep_alive=True)
+
+
+def setup_local():
+    cfg = machine()["local"]
+    if local_up() is None:
+        say("Starting Ollama")
+        start_ollama()
+        for _ in range(30):
+            if local_up() is not None:
+                break
+            time.sleep(1)
+    if local_up() is None:
+        say(f"Ollama does not answer at {cfg['url']}: run `{ollama_start_hint()}`", "✖")
+        return
+    if cfg["model"] not in (local_up() or []):
+        say(f"Downloading the local model {cfg['model']} (several GB, one time)")
+        if have("ollama"):
+            subprocess.run(["ollama", "pull", cfg["model"]], env=dict(os.environ, PATH=PATH_ENV, OLLAMA_HOST=cfg["url"]))
+        else:  # Ollama on another machine or in a container: pull through its API
+            req = urllib.request.Request(cfg["url"] + "/api/pull", data=json.dumps({"model": cfg["model"]}).encode(),
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=7200) as r:
+                for _ in r:
+                    pass
+    ans, _, _, _ = ask_local(cfg["model"], TEST_Q, 300)
+    say(f"Local model answers: {'yes' if '42' in ans else 'NO'}", "✔" if "42" in ans else "✖")
+
+
+def signins(interactive=True):
+    """Returns a list of problems. With interactive=True, opens the missing sign-ins one by one."""
+    problems = []
+    rc, out, _ = run(["claude", "auth", "status"], timeout=30)
+    try:
+        st = json.loads(out)
+    except ValueError:
+        st = {}
+    if not st.get("loggedIn"):
+        if interactive:
+            say("Sign in to Claude (a browser window opens, or follow the link it prints)", "→")
+            subprocess.run(["claude", "auth", "login"], env=dict(os.environ, PATH=PATH_ENV))
+        else:
+            problems.append("Claude is not signed in: run `claude auth login`")
+    elif st.get("loginExpiresAt"):
+        exp = dt.datetime.fromisoformat(st["loginExpiresAt"].replace("Z", "+00:00"))
+        days = (exp - dt.datetime.now(dt.timezone.utc)).days
+        if days < machine()["check"].get("login_warn_days", 7):
+            problems.append(f"Claude login expires in {max(days, 0)} days: run `claude auth login`")
+    if run(["codex", "login", "status"], timeout=30)[0] != 0:
+        if interactive:
+            # Without a desktop (server, container), the device code flow works from any browser.
+            device = IS_LINUX and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") or IS_WSL)
+            say("Sign in to Codex" + (" (open the link it prints on any device)" if device else " (a browser window opens)"), "→")
+            subprocess.run(["codex", "login", *(["--device-auth"] if device else [])], env=dict(os.environ, PATH=PATH_ENV))
+        else:
+            problems.append("Codex is not signed in: run `codex login`")
+    with tempfile.TemporaryDirectory() as tmp:
+        rc, out, _ = run(["gemini", "--skip-trust", "--approval-mode", "plan", "-p", TEST_Q], timeout=120, cwd=tmp)
+    if "42" not in clean(out):
+        if interactive:
+            say("Gemini needs signing in: it opens now. Choose a sign-in method, then type /quit.", "→")
+            subprocess.run(["gemini"], env=dict(os.environ, PATH=PATH_ENV))
+        else:
+            problems.append("Gemini does not answer: run `gemini` and sign in")
+    return problems
+
+
+def router_args():
+    exe = shutil.which("omniroute", path=PATH_ENV) or "omniroute"
+    return [exe, "serve", "--port", str(machine()["router"].get("port", 20128))]
+
+
+def setup_router():
+    cfg = machine()
+    if not svc_installed("omniroute") and router_up():
+        say("Stopping the OmniRoute started by hand, so the background job can own it")
+        run(["omniroute", "stop"], timeout=30)
+        time.sleep(3)
+    if svc_install("omniroute", router_args(), keep_alive=True):
+        say("OmniRoute now starts with your session and restarts if it stops", "✔")
+    elif svc_kind() == "none":
+        say("No systemd or cron here: OmniRoute is started now but will not start again after a restart.", "!")
+    for _ in range(45):
+        if router_up():
+            break
+        time.sleep(1)
+    if not router_up():
+        say(f"OmniRoute did not start: see {LOGS}/{_label('omniroute')}.log", "✖")
+        return False
+    conns = router_connections()
+    for provider, name in cfg.get("keys", {}).items():
+        if any(s == "active" for s in conns.get(provider, [])):
+            continue
+        key = key_get(name) or os.environ.get(name, "").strip() or None
+        if not key:
+            key = getpass.getpass(f"Paste your {provider} API key ({name}), or press Enter to skip: ").strip()
+            if not key:
+                say(f"No {provider} key: its models will be skipped", "!")
+                continue
+        say(f"{provider} key stored in {key_set(name, key)}", "✔")
+        rc, out, err = run(["omniroute", "providers", "add", provider, "--credential-stdin", "--yes"], stdin=key, timeout=60)
+        say(f"{provider}: {'added' if rc == 0 else clean(out + err)[-160:]}", "✔" if rc == 0 else "✖")
+    if "ollama-local" not in conns:
+        data = json.dumps({"baseUrl": cfg["local"]["url"] + "/v1"})
+        run(["omniroute", "providers", "add", "ollama-local", "--no-credential", "--name", "local", "--yes",
+             "--provider-specific-data", data], timeout=60)
+        say("Local model added to OmniRoute", "✔")
+    return True
+
+
+def check_args():
+    return [sys.executable, str(KIT / "ai-stack"), "check", "--quiet"]
+
+
+def cmd_setup(a):
+    if a.dry_run:
+        say(f"This computer: {platform.system()} {platform.machine()}{' (WSL)' if IS_WSL else ''}; "
+            f"background jobs use {svc_kind()}; settings in {MACHINE}")
+        for name, args, kw in (("omniroute", router_args(), {"keep_alive": True}), ("check", check_args(), {"weekly": True})):
+            for path, body in svc_files(name, args, **kw).items():
+                print(f"\n--- {path} ---\n{body}")
+        return
+    say("1/6 Checking this computer")
+    if not check_prereqs():
+        sys.exit(1)
+    say("2/6 Installing what is missing")
+    install()
+    say("3/6 Local model")
+    setup_local()
+    say("4/6 Sign-ins (only the missing ones open)")
+    for p in signins(interactive=True):
+        say(p, "!")
+    say("5/6 Router and keys")
+    if not setup_router():
+        sys.exit(1)
+    say("6/6 Testing models and building the combo")
+    cmd_check(argparse.Namespace(quiet=False))
+    if svc_install("check", check_args(), weekly=True):
+        say("Weekly check scheduled: Sundays 09:30", "✔")
+    link = LOCAL_BIN / "ai-stack"
+    if not (link.exists() or link.is_symlink()):
+        LOCAL_BIN.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(KIT / "ai-stack")
+    if str(LOCAL_BIN) not in os.environ.get("PATH", "").split(":"):
+        say(f"Add {LOCAL_BIN} to your PATH to type `ai-stack` anywhere: "
+            f"echo 'export PATH=\"$HOME/.local/bin:$PATH\"' >> ~/.{'zshrc' if IS_MAC else 'bashrc'}", "!")
+    say("Done. In a new project: ai-stack init", "✔")
+
+
+# ---------- check ----------
+
+def cmd_check(a):
+    cfg = machine()
+    rc = cfg["router"]
+    lines, problems = [f"# AI stack check {dt.datetime.now():%Y-%m-%d %H:%M}", ""], []
+    if not router_up():
+        svc_restart("omniroute", router_args())
+        time.sleep(10)
+    if not router_up():
+        problems.append("OmniRoute is not running")
+    else:
+        run(["omniroute", "backup"], timeout=120)
+        cands = (rc.get("signin_candidates", []) if rc.get("use_signin_providers") else []) + rc["candidates"]
+        if rc.get("local_last", True):
+            cands.append("ollama-local/" + cfg["local"]["model"])
+        working = []
+        for m in cands:
+            t0 = time.monotonic()
+            ans, served, _, err = router_chat(m, TEST_Q, 120 if m.startswith("ollama-local") else 60)
+            ok = "42" in ans
+            lines.append(f"- {'OK  ' if ok else 'FAIL'} {m} ({time.monotonic() - t0:.1f} s){'' if ok else ': ' + (err or ans)[:120]}")
+            if not a.quiet:
+                say(f"{m}: {'ok' if ok else 'failed ' + (err or ans)[:100]}", "✔" if ok else "✖")
+            if ok:
+                working.append(m)
+        if not [m for m in working if not m.startswith("ollama-local")]:
+            problems.append("No cloud model answered: the router falls back to the local model only")
+        if working and combo_models(rc["combo"]) != working:
+            if combo_models(rc["combo"]) is not None:
+                run(["omniroute", "combo", "delete", rc["combo"], "--yes"], timeout=30)
+            r, out, err = run(["omniroute", "combo", "create", rc["combo"], "--strategy", "priority",
+                               "--models", ",".join(working)], timeout=30)
+            run(["omniroute", "combo", "switch", rc["combo"]], timeout=30)
+            lines.append(f"\nCombo `{rc['combo']}` rebuilt: {' → '.join(working)}")
+            if not a.quiet:
+                say(f"Combo {rc['combo']} rebuilt with {len(working)} models", "✔")
+        dropped = [m for m in cands if m not in working]
+        if dropped and a.quiet:
+            problems.append(f"{len(dropped)} model(s) dropped from {rc['combo']}: " + ", ".join(m.split('/')[-1] for m in dropped))
+    if local_up() is None:
+        problems.append(f"Ollama is not running: run `{ollama_start_hint()}`")
+    problems += signins(interactive=False)
+    lines += ["", "## Needs you" if problems else "## Nothing needs you", *[f"- {p}" for p in problems]]
+    LOGS.mkdir(parents=True, exist_ok=True)
+    (LOGS / f"check-{dt.date.today()}.md").write_text("\n".join(lines) + "\n")
+    for p in problems:
+        notify(p) if a.quiet else say(p, "!")
+    if not a.quiet:
+        say(f"Report: {LOGS}/check-{dt.date.today()}.md")
+
+
+def cmd_doctor(a):
+    for tool in ("node", "ollama", "claude", "codex", "gemini", "omniroute"):
+        say(f"{tool}: {'installed' if have(tool) else 'missing'}", "✔" if have(tool) else "✖")
+    say(f"Node version suits OmniRoute: {'yes' if node_ok() else 'no'}", "✔" if node_ok() else "✖")
+    models = local_up()
+    say(f"Ollama: {'running, ' + str(len(models)) + ' models' if models is not None else 'not running'}", "✔" if models is not None else "✖")
+    up = router_up()
+    say(f"OmniRoute: {'running on ' + router_url() if up else 'not running'}", "✔" if up else "✖")
+    if up:
+        combo = combo_models(machine()["router"]["combo"])
+        say(f"Combo {machine()['router']['combo']}: {' → '.join(combo) if combo else 'missing'}", "✔" if combo else "✖")
+    say(f"This computer: {platform.system()} {platform.machine()}{' (WSL)' if IS_WSL else ''}, settings in {MACHINE}")
+    for name in ("omniroute", "check"):
+        on = svc_installed(name)
+        say(f"Background job {name} ({svc_kind()}): {'installed' if on else 'not installed'}", "✔" if on else "!")
+    for p in signins(interactive=False):
+        say(p, "!")
+
+
+def cmd_uninstall(a):
+    for name in ("check", "omniroute", "ollama"):
+        svc_remove(name)
+    link = LOCAL_BIN / "ai-stack"
+    if link.is_symlink() and link.resolve() == (KIT / "ai-stack").resolve():
+        link.unlink()
+    elif link.is_file() and str(KIT / "ai-stack") in link.read_text(errors="replace"):
+        link.unlink()  # the launcher install.sh writes
+    say("Background jobs and the ai-stack command removed.", "✔")
+    say(f"Kept: settings, logs and any key file in {CONF}; API keys in the keychain (service ai-stack); "
+        "OmniRoute data and backups in ~/.omniroute; the installed tools and models.")
+    say(f"To remove the kit itself: rm -rf {KIT}")
+
+
+# ---------- init ----------
+
+def cmd_init(a):
+    root = Path(a.dir).resolve()
+    ai = root / ".ai"
+    ai.mkdir(parents=True, exist_ok=True)
+    created = []
+    for src, dst in ((KIT / "templates" / "stack.toml", ai / "stack.toml"), (KIT / "templates" / "AI-STACK.md", root / "AI-STACK.md")):
+        if not dst.exists():
+            shutil.copy(src, dst)
+            created.append(dst.relative_to(root))
+    block = ("<!-- ai-stack -->\n## AI models\n\nThis project uses the free-first method. Before calling any AI model, read "
+             "`AI-STACK.md` and use `ai-stack ask --role <role>` (roles in `.ai/stack.toml`). Use `plan` (Claude) only "
+             "for decisions and code; `private` for anything that must stay on this computer.\n<!-- /ai-stack -->\n")
+    for name in ("CLAUDE.md", "AGENTS.md"):
+        f = root / name
+        text = f.read_text() if f.exists() else ""
+        if "<!-- ai-stack -->" not in text:
+            f.write_text((text.rstrip() + "\n\n" if text.strip() else "") + block)
+            created.append(name + (" (section added)" if text.strip() else ""))
+    gi = root / ".gitignore"
+    text = gi.read_text() if gi.exists() else ""
+    if ".ai/usage/" not in text:
+        gi.write_text((text.rstrip() + "\n" if text.strip() else "") + ".ai/usage/\n")
+        created.append(".gitignore (.ai/usage/ ignored)")
+    say(f"{root}: " + (", ".join(map(str, created)) if created else "already set up"), "✔")
+
+
+# ---------- ask ----------
+
+def project_cfg(start):
+    for d in (start, *start.parents):
+        f = d / ".ai" / "stack.toml"
+        if f.exists():
+            return d, tomllib.loads(f.read_text())
+    return start, tomllib.loads((KIT / "templates" / "stack.toml").read_text())
+
+
+def ask_local(model, prompt, timeout):
+    body = json.dumps({"model": model, "stream": False, "messages": [{"role": "user", "content": prompt}],
+                       "options": {"temperature": 0.2, "num_ctx": 8192}}).encode()
+    req = urllib.request.Request(machine()["local"]["url"] + "/api/chat", data=body,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            d = json.load(r)
+        return d["message"]["content"].strip(), d.get("prompt_eval_count", 0), d.get("eval_count", 0), ""
+    except Exception as e:  # noqa: BLE001
+        return "", 0, 0, str(e)[:200]
+
+
+def engine(name, prompt, cfg, root, limit):
+    """Returns a usage row with the answer under "answer"."""
+    row = {"engine": name, "model": "", "in": 0, "out": 0, "cache_read": 0, "cache_write": 0, "cost_usd": 0.0,
+           "estimated": True, "note": "", "answer": ""}
+    est = lambda s: round(len(s) / 4)  # noqa: E731 - about 4 characters per token
+    if name == "local":
+        m = machine()["local"]["model"]
+        ans, i, o, err = ask_local(m, prompt, limit)
+        row.update(model=m, answer=ans, note=err, **{"in": i, "out": o, "estimated": False})
+    elif name == "router":
+        combo = machine()["router"]["combo"]
+        ans, served, tok, err = router_chat(combo, prompt, limit)
+        row.update(model=f"{combo}:{served}", answer=ans, note=err, **{"in": est(prompt), "out": est(ans)})
+    elif name == "gemini":
+        with tempfile.TemporaryDirectory() as tmp:  # an empty folder: it can read nothing of the project
+            rc, out, err = run(["gemini", "--skip-trust", "--approval-mode", "plan", "-p", "Answer the request given on standard input."],
+                               timeout=limit, stdin=prompt, cwd=tmp)
+        ans = clean(out)
+        row.update(model="gemini-cli", answer=ans if rc == 0 else "", note="" if rc == 0 else clean(err)[-200:],
+                   **{"in": est(prompt), "out": est(ans)})
+    elif name == "codex":
+        with tempfile.TemporaryDirectory() as tmp:
+            outf = Path(tmp) / "answer.txt"
+            rc, out, err = run(["codex", "exec", "-s", "read-only", "--skip-git-repo-check", "--ephemeral", "-C", tmp,
+                                "-o", str(outf), "-"], timeout=limit, stdin=prompt)
+            ans = outf.read_text().strip() if outf.exists() else ""
+        m = re.search(r"tokens used\W*([\d,]+)", out + err, re.I)
+        row.update(model="codex", answer=ans, note="" if ans else clean(err)[-200:],
+                   **{"in": int(m.group(1).replace(",", "")) if m else est(prompt), "out": 0 if m else est(ans),
+                      "estimated": not m})
+    elif name == "claude":
+        tools = cfg.get("claude", {}).get("tools", "Read Glob Grep").split()
+        rc, out, err = run(["claude", "-p", "--safe-mode", "--strict-mcp-config", "--tools", *tools,
+                            "--permission-mode", "dontAsk", "--output-format", "json"],
+                           timeout=limit, stdin=prompt, cwd=str(root))
+        try:
+            d = json.loads(out)
+            u = d.get("usage") or {}
+            ans = "" if d.get("is_error") else str(d.get("result") or "")
+            row.update(model=",".join(sorted(d.get("modelUsage") or {})) or "claude", answer=ans,
+                       note="" if ans else str(d.get("result"))[:200], estimated=False,
+                       cost_usd=round(d.get("total_cost_usd") or 0, 6),
+                       cache_read=u.get("cache_read_input_tokens") or 0,
+                       cache_write=u.get("cache_creation_input_tokens") or 0,
+                       **{"in": u.get("input_tokens") or 0, "out": u.get("output_tokens") or 0})
+        except ValueError:
+            row.update(model="claude", note=(clean(out + err) or "no answer")[-200:])
+    else:
+        row["note"] = f"unknown engine {name}"
+    return row
+
+
+def log_usage(root, row):
+    d = root / ".ai" / "usage"
+    d.mkdir(parents=True, exist_ok=True)
+    with open(d / f"{dt.date.today()}.jsonl", "a") as f:
+        f.write(json.dumps({k: v for k, v in row.items() if k != "answer"}) + "\n")
+
+
+def cmd_ask(a):
+    root, cfg = project_cfg(Path.cwd())
+    role = cfg.get("roles", {}).get(a.role)
+    if not role:
+        sys.exit(f"Unknown role {a.role!r}. Roles: {', '.join(cfg.get('roles', {}))}")
+    chain = ["local"] if a.private else list(role["chain"])
+    if a.engine:
+        chain = [a.engine]
+    prompt = a.prompt or ""
+    for f in a.input or []:
+        prompt += f"\n\n--- {f} ---\n" + Path(f).read_text(errors="replace")
+    if not sys.stdin.isatty():
+        piped = sys.stdin.read()
+        if piped.strip():
+            prompt += "\n\n" + piped
+    if not prompt.strip():
+        sys.exit("Nothing to ask: give a prompt, --input FILE or standard input.")
+    limits = cfg.get("limits", {})
+    for name in chain:
+        t0 = time.monotonic()
+        row = engine(name, prompt, cfg, root, int(limits.get(name, 300)))
+        ok = usable(row["answer"], a.min_chars)
+        row.update(ts=dt.datetime.now().astimezone().isoformat(timespec="seconds"), role=a.role, ok=ok,
+                   seconds=round(time.monotonic() - t0, 1))
+        if not ok and not row["note"]:
+            row["note"] = "answer failed the check: " + row["answer"][:120]
+        log_usage(root, row)
+        if ok:
+            print(row["answer"])
+            print(f"[ai-stack] {a.role}: answered by {name} ({row['model']}) in {row['seconds']} s", file=sys.stderr)
+            return
+        print(f"[ai-stack] {name} failed: {row['note'][:160]}", file=sys.stderr)
+    sys.exit(1)
+
+
+def cmd_usage(a):
+    root, _ = project_cfg(Path.cwd())
+    rows = []
+    for i in range(a.days):
+        f = root / ".ai" / "usage" / f"{dt.date.today() - dt.timedelta(days=i)}.jsonl"
+        if f.exists():
+            rows += [json.loads(l) for l in f.read_text().splitlines() if l.strip()]
+    if not rows:
+        print(f"No model calls logged in {root} in the last {a.days} days.")
+        return
+    print(f"{'engine':8} {'calls':>5} {'failed':>6} {'in':>9} {'out':>8} {'cache rd':>9} {'cache wr':>9} {'cost $':>8} {'avg s':>6}")
+    for e in sorted({r["engine"] for r in rows}):
+        rs = [r for r in rows if r["engine"] == e]
+        s = lambda k: sum(r.get(k) or 0 for r in rs)  # noqa: E731
+        est = "~" if any(r.get("estimated") for r in rs) else " "
+        print(f"{e:8} {len(rs):>5} {sum(not r['ok'] for r in rs):>6} {est}{s('in'):>8} {s('out'):>8} "
+              f"{s('cache_read'):>9} {s('cache_write'):>9} {s('cost_usd'):>8.2f} {s('seconds') / len(rs):>6.1f}")
+    print("~ = estimated from text length. Claude's cost is the API-equivalent figure, not a bill.")
+
+
+def main():
+    p = argparse.ArgumentParser(prog="ai-stack", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("setup", help="once per computer")
+    s.add_argument("--dry-run", action="store_true", help="change nothing; show the background jobs it would install")
+    s.set_defaults(fn=cmd_setup)
+    c = sub.add_parser("check", help="test models, rebuild the combo, warn about logins")
+    c.add_argument("--quiet", action="store_true", help="no output; notify only when something needs you")
+    c.set_defaults(fn=cmd_check)
+    sub.add_parser("doctor", help="show status").set_defaults(fn=cmd_doctor)
+    sub.add_parser("uninstall", help="remove the background jobs and the command (keeps tools, models, keys)").set_defaults(fn=cmd_uninstall)
+    i = sub.add_parser("init", help="add the method to a project")
+    i.add_argument("dir", nargs="?", default=".")
+    i.set_defaults(fn=cmd_init)
+    k = sub.add_parser("ask", help="ask a model, free first")
+    k.add_argument("prompt", nargs="?")
+    k.add_argument("--role", default="draft")
+    k.add_argument("--input", action="append", help="a file to add to the prompt (repeatable)")
+    k.add_argument("--private", action="store_true", help="use only the local model")
+    k.add_argument("--engine", help="force one engine: local, router, gemini, codex or claude")
+    k.add_argument("--min-chars", type=int, default=1, help="reject shorter answers")
+    k.set_defaults(fn=cmd_ask)
+    u = sub.add_parser("usage", help="this project's model usage")
+    u.add_argument("--days", type=int, default=7)
+    u.set_defaults(fn=cmd_usage)
+    a = p.parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,35 @@
+# Machine settings for ai-stack. One file per computer, kept in ~/.config/ai-stack/stack.toml. Edit, then run: ai-stack check
+
+[local]
+# The local Ollama model: free, private, used first for drafting and for private data.
+model = "qwen2.5-coder:14b"
+url = "http://127.0.0.1:11434"
+
+[router]
+# OmniRoute's priority combo. `ai-stack check` tests every candidate below with one
+# real request and builds the combo from the ones that answer, in this order.
+combo = "free-first"
+port = 20128
+candidates = [
+  "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
+  "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+  "nvidia/poolside/laguna-xs-2.1",
+  "openrouter/nvidia/nemotron-3.5-lightning:free",
+]
+# Providers that need a browser sign-in which expires. Off by default: turn on to put
+# them first in the combo (Gemini 3 Flash was the best performer in November 2026).
+use_signin_providers = false
+signin_candidates = ["agy/gemini-3-flash", "kiro/auto"]
+# The local model is always added as the last rung, so a request still gets an answer offline.
+local_last = true
+
+# API-key providers. The key is stored in the macOS Keychain or the Linux keyring (service "ai-stack",
+# account = the name below), or in ~/.config/ai-stack/keys.env when there is no keyring.
+# `ai-stack setup` asks once. It also reads the key from an environment variable of that name.
+[keys]
+openrouter = "OPENROUTER_API_KEY"
+nvidia = "NVIDIA_API_KEY"
+
+[check]
+# Warn when the Claude login expires within this many days.
+login_warn_days = 7
