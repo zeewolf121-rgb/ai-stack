@@ -351,12 +351,16 @@ def svc_install(name, args, weekly=False, keep_alive=False):
         if changed:
             keep = [l for l in cur.splitlines() if not l.endswith(f"{CRON_TAG}{name}")]
             run(["crontab", "-"], timeout=10, stdin="\n".join(keep + [line]) + "\n")
-        if keep_alive:
+        if keep_alive and not _running(name):
             svc_restart(name, args)  # @reboot covers the next start; start it now too
         return changed
-    if keep_alive:
+    if keep_alive and not _running(name):
         svc_restart(name, args)
     return False
+
+
+def _running(name):
+    return router_up() if name == "omniroute" else local_up() is not None
 
 
 def svc_remove(name):
