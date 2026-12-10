@@ -1,0 +1,53 @@
+name: windows
+on:
+  push:
+    paths: ["windows/**", "docker/**", ".github/workflows/windows.yml"]
+  pull_request:
+    paths: ["windows/**", "docker/**", ".github/workflows/windows.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  powershell-5-1:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: powershell   # Windows PowerShell 5.1, as on a normal Windows PC
+    steps:
+      - uses: actions/checkout@v5
+      - name: Parse every script with Windows PowerShell 5.1
+        run: |
+          $PSVersionTable.PSVersion
+          $bad = 0
+          foreach ($f in Get-ChildItem windows, docker -Filter *.ps1 -Recurse) {
+            $e = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$e)
+            if ($e.Count) { $bad++; $e | ForEach-Object { "$($f.Name): $($_.Message)" } } else { "$($f.Name): ok" }
+          }
+          if ($bad) { exit 1 }
+      - name: The ai-stack command maps project folders into the container
+        run: |
+          $app = Join-Path $env:RUNNER_TEMP 'app'; $bin = Join-Path $app 'bin'; $stub = Join-Path $env:RUNNER_TEMP 'stub'
+          $projects = Join-Path $env:RUNNER_TEMP 'My Projects'
+          New-Item -ItemType Directory -Force $bin, $stub, (Join-Path $projects 'demo\sub') | Out-Null
+          Copy-Item docker\ai-stack-host.ps1 $bin
+          Set-Content (Join-Path $bin 'ai-stack.cmd') "@echo off`r`npowershell -NoProfile -ExecutionPolicy Bypass -File `"%~dp0ai-stack-host.ps1`" %*`r`nexit /b %ERRORLEVEL%" -Encoding ASCII
+          @{ projects = $projects; container = 'ai-stack' } | ConvertTo-Json | Set-Content (Join-Path $app 'host.json')
+          # A stand-in for docker: "inspect" says the container runs; "exec" prints what it was given.
+          Set-Content (Join-Path $stub 'docker.cmd') "@echo off`r`nif `"%1`"==`"inspect`" (echo true& exit /b 0)`r`necho ARGS: %*`r`nmore" -Encoding ASCII
+          $env:Path = "$stub;$bin;$env:Path"
+          Set-Location (Join-Path $projects 'demo\sub')
+          $out = cmd /c 'ai-stack ask --role draft "hello world" < NUL' | Out-String
+          $out
+          if ($out -notmatch '-w /work/demo/sub ai-stack ai-stack ask --role draft "hello world"') { throw 'project folder not mapped' }
+          $out = 'piped text é' | cmd /c 'ai-stack ask --role draft' | Out-String
+          $out
+          if ($out -notmatch 'piped text') { throw 'piped input not passed on' }
+          Set-Location $env:RUNNER_TEMP
+          cmd /c 'ai-stack ask hi < NUL'
+          if ($LASTEXITCODE -ne 1) { throw 'outside the shared folder should fail with exit 1' }
+          $out = cmd /c 'ai-stack doctor < NUL' | Out-String
+          if ($out -notmatch '-w /home/node ai-stack ai-stack doctor') { throw 'doctor should run in the container home' }
+          'all checks passed'

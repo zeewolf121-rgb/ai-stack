@@ -1,0 +1,6 @@
+.git
+logs
+__pycache__
+windows
+*.md
+!templates/*.md

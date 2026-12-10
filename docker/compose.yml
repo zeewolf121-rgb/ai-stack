@@ -1,0 +1,37 @@
+# Started by the Windows setup wizard (or: docker compose --env-file <file> up -d --build).
+name: ai-stack
+
+services:
+  ai-stack:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: ai-stack:local
+    container_name: ai-stack
+    restart: unless-stopped
+    # The router answers only on this computer, never on the network.
+    ports:
+      - "127.0.0.1:${AI_STACK_PORT:-20128}:20128"
+    environment:
+      AI_STACK_LOCAL_MODEL: ${AI_STACK_LOCAL_MODEL-qwen2.5-coder:14b}
+      AI_STACK_LOCAL_URL: ${AI_STACK_LOCAL_URL-http://host.docker.internal:11434}
+      AI_STACK_WEEKLY: ${AI_STACK_WEEKLY:-Sun 09:30}
+      AI_STACK_SKIP: ${AI_STACK_SKIP-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - home:/home/node
+      - ${AI_STACK_PROJECTS:?Set AI_STACK_PROJECTS to the folder to share}:/work
+
+  # Optional: the local model in its own container (docker compose --profile ollama up -d).
+  ollama:
+    image: ollama/ollama
+    container_name: ai-stack-ollama
+    profiles: ["ollama"]
+    restart: unless-stopped
+    volumes:
+      - ollama:/root/.ollama
+
+volumes:
+  home:
+  ollama:
