@@ -395,13 +395,13 @@ def router_up():
 
 
 def router_connections():
-    """{provider: [status, ...]} from `omniroute providers list` (its JSON output flag is ignored)."""
+    """{provider: [(id, status), ...]} from `omniroute providers list` (its JSON output flag is ignored)."""
     _, out, _ = run(["omniroute", "providers", "list"], timeout=30)
     conns = {}
     for line in clean(out).splitlines():
         parts = line.split()
         if len(parts) >= 2 and re.fullmatch(r"[0-9a-f]{8}", parts[0]):
-            conns.setdefault(parts[1], []).append(parts[-1] if len(parts) > 2 else "")
+            conns.setdefault(parts[1], []).append((parts[0], parts[-1] if len(parts) > 2 else ""))
     return conns
 
 
@@ -656,8 +656,10 @@ def setup_router():
         return False
     conns = router_connections()
     for provider, name in cfg.get("keys", {}).items():
-        if any(s == "active" for s in conns.get(provider, [])):
+        if any(s == "active" for _, s in conns.get(provider, [])):
             continue
+        for cid, _ in conns.get(provider, []):  # a rejected key: replace it rather than add another
+            run(["omniroute", "providers", "remove", cid, "--yes"], timeout=30)
         key = key_get(name) or os.environ.get(name, "").strip() or None
         if not key:
             try:
