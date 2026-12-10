@@ -769,6 +769,9 @@ def cmd_check(a):
 
 def cmd_doctor(a):
     for tool in ("node", "ollama", "claude", "codex", "gemini", "omniroute"):
+        if tool == "ollama" and not have(tool) and local_up() is not None:
+            say(f"ollama: not installed here, reached at {machine()['local']['url']}", "✔")
+            continue
         say(f"{tool}: {'installed' if have(tool) else 'missing'}", "✔" if have(tool) else "✖")
     say(f"Node version suits OmniRoute: {'yes' if node_ok() else 'no'}", "✔" if node_ok() else "✖")
     models = local_up()
