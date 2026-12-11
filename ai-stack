@@ -38,6 +38,9 @@ LOGS = CONF / "logs"
 IS_MAC = platform.system() == "Darwin"
 IS_LINUX = platform.system() == "Linux"
 IS_WSL = IS_LINUX and "microsoft" in platform.release().lower()
+# Inside the ai-stack Docker image: tools are baked in, and `ai-stack serve` (the container's
+# main process) keeps the router running and runs the weekly check, instead of launchd/systemd/cron.
+IN_CONTAINER = os.environ.get("AI_STACK_IN_CONTAINER") == "1"
 LOCAL_BIN = HOME / ".local" / "bin"
 _dirs = (["/opt/homebrew/bin", "/opt/homebrew/sbin"] if IS_MAC else []) + [str(LOCAL_BIN), "/usr/local/bin",
                                                                        "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
@@ -55,11 +58,23 @@ def say(msg, kind="·"):
     print(f"{kind} {msg}", flush=True)
 
 
+def apply_env_settings():
+    """First run only: AI_STACK_LOCAL_MODEL, AI_STACK_LOCAL_URL and AI_STACK_WEEKLY override the defaults."""
+    text = MACHINE.read_text()
+    for env, key in (("AI_STACK_LOCAL_MODEL", "model"), ("AI_STACK_LOCAL_URL", "url")):
+        if env in os.environ:
+            text = re.sub(rf'(?m)^{key} = ".*"$', f'{key} = "{os.environ[env]}"', text, count=1)
+    if os.environ.get("AI_STACK_WEEKLY"):
+        text = re.sub(r"(?m)^\[check\]$", f'[check]\nweekly = "{os.environ["AI_STACK_WEEKLY"]}"', text, count=1)
+    MACHINE.write_text(text)
+
+
 def machine():
     if not MACHINE.exists():
         MACHINE.parent.mkdir(parents=True, exist_ok=True)
         old = KIT / "stack.toml"  # settings from before the move to ~/.config
         shutil.copy(old if old.exists() else KIT / "defaults" / "stack.toml", MACHINE)
+        apply_env_settings()
     return tomllib.loads(MACHINE.read_text())
 
 
@@ -80,7 +95,7 @@ def run(cmd, timeout=60, stdin=None, cwd=None, env=None):
         for sig in (signal.SIGTERM, signal.SIGKILL):
             try:
                 os.killpg(p.pid, sig)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):  # already gone (macOS reports EPERM)
                 break
             time.sleep(2)
         out, err = p.communicate()
@@ -237,6 +252,8 @@ def _label(name):
 
 
 def svc_kind():
+    if IN_CONTAINER:
+        return "container"
     if IS_MAC:
         return "launchd"
     if IS_LINUX and have("systemctl") and run(["systemctl", "--user", "show-environment"], timeout=10)[0] == 0:
@@ -251,6 +268,8 @@ def _crontab():
 
 def svc_installed(name):
     kind = svc_kind()
+    if kind == "container":
+        return True
     if kind == "launchd":
         return (AGENTS / f"{_label(name)}.plist").exists()
     if kind == "systemd":
@@ -299,6 +318,8 @@ def _spawn(args, log):
 
 def svc_restart(name, args=None):
     kind = svc_kind()
+    if kind == "container":
+        return  # `ai-stack serve` restarts the router by itself
     if kind == "launchd":
         run(["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{_label(name)}"], timeout=20)
     elif kind == "systemd":
@@ -312,6 +333,8 @@ def svc_install(name, args, weekly=False, keep_alive=False):
     """Installs or updates a background job. Returns True when something changed."""
     LOGS.mkdir(parents=True, exist_ok=True)
     kind = svc_kind()
+    if kind == "container":
+        return False  # `ai-stack serve` runs the router and the weekly check
     files = svc_files(name, args, weekly, keep_alive)
     if kind == "launchd":
         (plist, body), = files.items()
@@ -365,6 +388,8 @@ def _running(name):
 
 def svc_remove(name):
     kind = svc_kind()
+    if kind == "container":
+        return
     if kind == "launchd":
         run(["launchctl", "bootout", f"gui/{os.getuid()}/{_label(name)}"], timeout=20)
         (AGENTS / f"{_label(name)}.plist").unlink(missing_ok=True)
@@ -447,6 +472,8 @@ def total_memory_gb():
 
 
 def check_prereqs():
+    if IN_CONTAINER:
+        return True
     ok = True
     arch = platform.machine().lower()
     if IS_MAC:
@@ -512,6 +539,10 @@ def install_node_linux():
 
 
 def install():
+    if IN_CONTAINER:
+        for tool in ("node", "codex", "gemini", "omniroute", "claude"):
+            say(f"{tool}: {'ok' if have(tool) else 'NOT IN THE IMAGE'}", "✔" if have(tool) else "✖")
+        return
     if not node_ok():
         say("Installing Node.js (OmniRoute needs 22.22.2+ or 24 to 26)")
         if IS_MAC:
@@ -544,6 +575,11 @@ def install():
         say(f"{tool}: {'ok' if have(tool) else 'NOT INSTALLED'}", "✔" if have(tool) else "✖")
 
 
+def local_enabled():
+    cfg = machine()["local"]
+    return bool(cfg.get("model")) and bool(cfg.get("url"))
+
+
 def local_up():
     try:
         with urllib.request.urlopen(machine()["local"]["url"] + "/api/tags", timeout=3) as r:
@@ -553,12 +589,16 @@ def local_up():
 
 
 def ollama_start_hint():
+    if IN_CONTAINER:
+        return "start Ollama on the computer, or the ollama container (docker compose --profile ollama up -d)"
     if IS_MAC:
         return "brew services start ollama"
     return "sudo systemctl start ollama   (without systemd: ollama serve)"
 
 
 def start_ollama():
+    if IN_CONTAINER:
+        return
     if IS_MAC:
         run(["brew", "services", "start", "ollama"], timeout=60)
     elif have("systemctl") and run(["systemctl", "is-enabled", "ollama"], timeout=10)[0] == 0:
@@ -570,6 +610,9 @@ def start_ollama():
 
 def setup_local():
     cfg = machine()["local"]
+    if not local_enabled():
+        say("No local model chosen: skipped. Private questions will have no model to go to.", "!")
+        return
     if local_up() is None:
         say("Starting Ollama")
         start_ollama()
@@ -597,11 +640,16 @@ def setup_local():
 def signins(interactive=True):
     """Returns a list of problems. With interactive=True, opens the missing sign-ins one by one."""
     problems = []
-    rc, out, _ = run(["claude", "auth", "status"], timeout=30)
-    try:
-        st = json.loads(out)
-    except ValueError:
-        st = {}
+    # AI_STACK_SKIP=claude,codex,gemini: tools the user has no account for; not opened, not warned about.
+    skip = {s.strip().lower() for s in os.environ.get("AI_STACK_SKIP", "").split(",") if s.strip()}
+    if "claude" in skip:
+        st = {"loggedIn": True}
+    else:
+        rc, out, _ = run(["claude", "auth", "status"], timeout=30)
+        try:
+            st = json.loads(out)
+        except ValueError:
+            st = {}
     if not st.get("loggedIn"):
         if interactive:
             say("Sign in to Claude (a browser window opens, or follow the link it prints)", "→")
@@ -613,7 +661,7 @@ def signins(interactive=True):
         days = (exp - dt.datetime.now(dt.timezone.utc)).days
         if days < machine()["check"].get("login_warn_days", 7):
             problems.append(f"Claude login expires in {max(days, 0)} days: run `claude auth login`")
-    if run(["codex", "login", "status"], timeout=30)[0] != 0:
+    if "codex" not in skip and run(["codex", "login", "status"], timeout=30)[0] != 0:
         if interactive:
             # Without a desktop (server, container), the device code flow works from any browser.
             device = IS_LINUX and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") or IS_WSL)
@@ -621,8 +669,10 @@ def signins(interactive=True):
             subprocess.run(["codex", "login", *(["--device-auth"] if device else [])], env=dict(os.environ, PATH=PATH_ENV))
         else:
             problems.append("Codex is not signed in: run `codex login`")
-    with tempfile.TemporaryDirectory() as tmp:
-        rc, out, _ = run(["gemini", "--skip-trust", "--approval-mode", "plan", "-p", TEST_Q], timeout=120, cwd=tmp)
+    out = "42" if "gemini" in skip else ""  # a skipped Gemini counts as fine
+    if "gemini" not in skip:
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, out, _ = run(["gemini", "--skip-trust", "--approval-mode", "plan", "-p", TEST_Q], timeout=120, cwd=tmp)
     if "42" not in clean(out):
         if interactive:
             say("Gemini needs signing in: it opens now. Choose a sign-in method, then type /quit.", "→")
@@ -661,18 +711,20 @@ def setup_router():
         for cid, _ in conns.get(provider, []):  # a rejected key: replace it rather than add another
             run(["omniroute", "providers", "remove", cid, "--yes"], timeout=30)
         key = key_get(name) or os.environ.get(name, "").strip() or None
-        if not key:
+        if not key and (os.environ.get("AI_STACK_NONINTERACTIVE") == "1" or not sys.stdin.isatty()):
+            key = ""  # nobody to ask: set the environment variable (or ai-stack _setkey) and run setup again
+        elif not key:
             try:
                 key = getpass.getpass(f"Paste your {provider} API key ({name}), or press Enter to skip: ").strip()
             except (EOFError, KeyboardInterrupt):
-                key = ""  # no terminal to type in: set the {name} environment variable and run setup again
-            if not key:
-                say(f"No {provider} key: its models will be skipped", "!")
-                continue
+                key = ""
+        if not key:
+            say(f"No {provider} key: its models will be skipped", "!")
+            continue
         say(f"{provider} key stored in {key_set(name, key)}", "✔")
         rc, out, err = run(["omniroute", "providers", "add", provider, "--credential-stdin", "--yes"], stdin=key, timeout=60)
         say(f"{provider}: {'added' if rc == 0 else clean(out + err)[-160:]}", "✔" if rc == 0 else "✖")
-    if "ollama-local" not in conns:
+    if "ollama-local" not in conns and local_enabled():
         data = json.dumps({"baseUrl": cfg["local"]["url"] + "/v1"})
         run(["omniroute", "providers", "add", "ollama-local", "--no-credential", "--name", "local", "--yes",
              "--provider-specific-data", data], timeout=60)
@@ -702,13 +754,19 @@ def cmd_setup(a):
     say("3/6 Local model")
     setup_local()
     say("4/6 Sign-ins (only the missing ones open)")
-    for p in signins(interactive=True):
+    # AI_STACK_NONINTERACTIVE=1, or no terminal: report missing sign-ins instead of opening them.
+    interactive = sys.stdin.isatty() and os.environ.get("AI_STACK_NONINTERACTIVE") != "1"
+    for p in signins(interactive=interactive):
         say(p, "!")
     say("5/6 Router and keys")
     if not setup_router():
         sys.exit(1)
     say("6/6 Testing models and building the combo")
     cmd_check(argparse.Namespace(quiet=False))
+    if IN_CONTAINER:
+        say(f"Weekly check: {weekly_spec()} UTC, run by the container", "✔")
+        say("Done. On the computer, in a project inside the shared folder: ai-stack init", "✔")
+        return
     if svc_install("check", check_args(), weekly=True):
         say("Weekly check scheduled: Sundays 09:30", "✔")
     link = LOCAL_BIN / "ai-stack"
@@ -735,7 +793,7 @@ def cmd_check(a):
     else:
         run(["omniroute", "backup"], timeout=120)
         cands = (rc.get("signin_candidates", []) if rc.get("use_signin_providers") else []) + rc["candidates"]
-        if rc.get("local_last", True):
+        if rc.get("local_last", True) and local_enabled():
             cands.append("ollama-local/" + cfg["local"]["model"])
         working = []
         for m in cands:
@@ -761,7 +819,7 @@ def cmd_check(a):
         dropped = [m for m in cands if m not in working]
         if dropped and a.quiet:
             problems.append(f"{len(dropped)} model(s) dropped from {rc['combo']}: " + ", ".join(m.split('/')[-1] for m in dropped))
-    if local_up() is None:
+    if local_enabled() and local_up() is None:
         problems.append(f"Ollama is not running: run `{ollama_start_hint()}`")
     problems += signins(interactive=False)
     lines += ["", "## Needs you" if problems else "## Nothing needs you", *[f"- {p}" for p in problems]]
@@ -775,24 +833,78 @@ def cmd_check(a):
 
 def cmd_doctor(a):
     for tool in ("node", "ollama", "claude", "codex", "gemini", "omniroute"):
+        if tool == "ollama" and (IN_CONTAINER or not local_enabled()):
+            continue
         if tool == "ollama" and not have(tool) and local_up() is not None:
             say(f"ollama: not installed here, reached at {machine()['local']['url']}", "✔")
             continue
         say(f"{tool}: {'installed' if have(tool) else 'missing'}", "✔" if have(tool) else "✖")
     say(f"Node version suits OmniRoute: {'yes' if node_ok() else 'no'}", "✔" if node_ok() else "✖")
-    models = local_up()
-    say(f"Ollama: {'running, ' + str(len(models)) + ' models' if models is not None else 'not running'}", "✔" if models is not None else "✖")
+    models = local_up() if local_enabled() else None
+    if not local_enabled():
+        say("Local model: none chosen", "!")
+    else:
+        say(f"Ollama at {machine()['local']['url']}: {'running, ' + str(len(models)) + ' models' if models is not None else 'not running'}",
+            "✔" if models is not None else "✖")
     up = router_up()
     say(f"OmniRoute: {'running on ' + router_url() if up else 'not running'}", "✔" if up else "✖")
     if up:
         combo = combo_models(machine()["router"]["combo"])
         say(f"Combo {machine()['router']['combo']}: {' → '.join(combo) if combo else 'missing'}", "✔" if combo else "✖")
-    say(f"This computer: {platform.system()} {platform.machine()}{' (WSL)' if IS_WSL else ''}, settings in {MACHINE}")
+    where = "the ai-stack container" if IN_CONTAINER else f"{platform.system()} {platform.machine()}{' (WSL)' if IS_WSL else ''}"
+    say(f"Running in: {where}, settings in {MACHINE}")
     for name in ("omniroute", "check"):
         on = svc_installed(name)
         say(f"Background job {name} ({svc_kind()}): {'installed' if on else 'not installed'}", "✔" if on else "!")
     for p in signins(interactive=False):
         say(p, "!")
+
+
+DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+
+def weekly_spec():
+    return machine()["check"].get("weekly", "Sun 09:30")
+
+
+def next_weekly(now):
+    day, hm = weekly_spec().split()
+    hh, mm = (int(x) for x in hm.split(":"))
+    target = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    target += dt.timedelta(days=(DAYS.index(day[:3].title()) - now.weekday()) % 7)
+    return target if target > now else target + dt.timedelta(days=7)
+
+
+def cmd_serve(a):
+    """The container's main process: keeps OmniRoute running and runs the weekly check."""
+    LOGS.mkdir(parents=True, exist_ok=True)
+    router, due = None, next_weekly(dt.datetime.now())
+    say(f"ai-stack serve: router on port {machine()['router'].get('port', 20128)}, weekly check {weekly_spec()} "
+        f"(next {due:%a %d %b %H:%M})")
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    try:
+        while True:
+            if router is None or router.poll() is not None:
+                if router is not None:
+                    say(f"OmniRoute stopped (exit {router.returncode}); starting it again", "!")
+                    time.sleep(5)
+                router = subprocess.Popen(router_args() + ["--no-open"], stdin=subprocess.DEVNULL,
+                                          env=dict(os.environ, PATH=PATH_ENV))
+            if dt.datetime.now() >= due:
+                subprocess.run([sys.executable, str(KIT / "ai-stack"), "check", "--quiet"])
+                due = next_weekly(dt.datetime.now())
+                say(f"Weekly check done; next {due:%a %d %b %H:%M}")
+            time.sleep(10)
+    finally:
+        if router and router.poll() is None:
+            router.terminate()
+
+
+def cmd_setkey(a):
+    value = sys.stdin.readline().strip()
+    if not value:
+        sys.exit("No key on standard input.")
+    say(f"{a.name} stored in {key_set(a.name, value)}", "✔")
 
 
 def cmd_uninstall(a):
@@ -867,6 +979,9 @@ def engine(name, prompt, cfg, root, limit):
     est = lambda s: round(len(s) / 4)  # noqa: E731 - about 4 characters per token
     if name == "local":
         m = machine()["local"]["model"]
+        if not local_enabled():
+            row["note"] = "no local model is set up on this computer"
+            return row
         ans, i, o, err = ask_local(m, prompt, limit)
         row.update(model=m, answer=ans, note=err, **{"in": i, "out": o, "estimated": False})
     elif name == "router":
@@ -984,6 +1099,11 @@ def main():
     c.add_argument("--quiet", action="store_true", help="no output; notify only when something needs you")
     c.set_defaults(fn=cmd_check)
     sub.add_parser("doctor", help="show status").set_defaults(fn=cmd_doctor)
+    sub.add_parser("serve", help="keep the router running and run the weekly check (the container's main process)"
+                   ).set_defaults(fn=cmd_serve)
+    sk = sub.add_parser("_setkey", help=argparse.SUPPRESS)
+    sk.add_argument("name")
+    sk.set_defaults(fn=cmd_setkey)
     sub.add_parser("uninstall", help="remove the background jobs and the command (keeps tools, models, keys)").set_defaults(fn=cmd_uninstall)
     i = sub.add_parser("init", help="add the method to a project")
     i.add_argument("dir", nargs="?", default=".")
